@@ -13,7 +13,7 @@ from figlib import (ACCENT, ACCENT_FILL, CONTAINER, GREY_FILL, INK, MUTED_STROKE
 
 T = {
     "ko": {
-        # README.md, 채점 요청 한 건 따라가기
+        # README.md, 커널 채점과 학습 보상 계산
         "wb.train": "학습 (EC2 GPU 노드 또는 HyperPod 노드)",
         "wb.model": "policy 모델 + vLLM", "wb.model_sub": "GRPO, on-policy",
         "wb.model_sub2": "g5.2xlarge 또는 ml.g5.2xlarge",

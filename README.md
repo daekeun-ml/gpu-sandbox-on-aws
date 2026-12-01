@@ -16,7 +16,7 @@
 시나리오 A와 B1에서는 SSM 터널로 EKS API에 접속합니다. 모든 워커를 SageMaker HyperPod에서 운영하는 B2에서는 EKS API에 직접 접속합니다. [B2 구성도와 실습](https://daekeun-ml.github.io/gpu-sandbox-on-aws/handson/scenarios/b/b2/)
 
 <details>
-<summary><b>채점 요청 한 건 따라가기</b></summary>
+<summary><b>커널 채점과 학습 보상 계산</b></summary>
 
 학습 노드는 모델이 생성한 커널을 지정된 샌드박스 pool로 전송합니다. 같은 프롬프트에서 나온 답안은 모두 한 버전의 pool에서 채점합니다. 샌드박스가 정확도와 기준 구현 대비 속도 향상 배수를 반환하면 트레이너가 학습 보상을 계산합니다.
 
@@ -33,12 +33,12 @@
 
 ## 아키텍처
 
-- **시나리오 A**는 모델 학습과 코드 채점에 서로 다른 EC2 GPU 노드를 사용합니다.
-- **시나리오 B1**은 SageMaker HyperPod에서 모델을 학습하고 EC2 샌드박스에서 코드를 채점합니다.
-- **시나리오 B2**는 시스템, 학습, 채점 워커를 모두 HyperPod에서 운영합니다. CloudFormation 스택 하나로 EKS 클러스터와 HyperPod 워커를 함께 생성합니다.
-- **시나리오 C**는 CPU 샌드박스에서 미리 준비한 답안을 채점하고 pool 버전을 교체합니다.
+- **시나리오 A:** 모델 학습과 코드 채점에 서로 다른 EC2 GPU 노드 사용
+- **시나리오 B1:** SageMaker HyperPod에서 모델 학습, EC2 샌드박스에서 코드 채점
+- **시나리오 B2:** 시스템, 학습, 채점 워커를 모두 HyperPod에서 운영
+- **시나리오 C:** CPU 샌드박스에서 미리 준비한 답안 채점 및 pool 버전 교체
 
-시나리오 A, B1, C에서는 CDK로 EKS 클러스터를 배포합니다. 세 구성 모두 EKS API 엔드포인트는 프라이빗입니다.
+시나리오 A, B1, C에서는 CDK로 EKS 클러스터를 배포하며 EKS API 엔드포인트는 프라이빗입니다. B2에서는 CloudFormation 스택 하나로 EKS 클러스터와 HyperPod 워커를 함께 생성합니다.
 
 ### 시나리오 A: EC2 GPU (기본)
 
@@ -77,12 +77,20 @@ EKS가 학습 Job을 배치하면 `trainer` 그룹의 학습 노드가 `sandbox`
 
 ### 요청 경로
 
-- trainer는 샌드박스에 요청할 때 라우팅 ConfigMap(`sandbox-routing`)의 스냅샷을 읽어 런타임과 버전을 정합니다. 보상 계산에 사용할 한 배치의 답안은 모두 같은 pool에서 채점합니다.
-    - 학습 중 v2로 전환한 뒤 배치에 새로 채점할 답안이 있으면 이전 pool의 결과가 캐시된 답안도 v2에서 다시 채점합니다.
-    - 배치 전체에 같은 pool의 채점 결과가 캐시돼 있으면 전환 후에도 그 결과를 그대로 사용합니다.
-    - 같은 배치를 채점하는 동안 버전이 여러 번 바뀌면 세 번째 요청에서 배치 전체를 한 pool에 보냅니다.
-- trainer는 CoreDNS에서 headless Service에 연결된 pod의 주소를 조회하고 `Ready` 상태인 pod에 `POST /v1/evaluate`를 직접 보냅니다. 이미 채점 중인 pod가 `503`을 반환하면 다른 pod에 다시 요청합니다.
-- trainer는 audience가 `gpu-sandbox`인 projected ServiceAccount 토큰을 요청에 포함합니다. 샌드박스 pod는 JWKS로 토큰을 오프라인 검증합니다. `sandbox` 네임스페이스에는 `default-deny` 정책을 적용하므로 `rl-trainer` 네임스페이스에서 지정된 레이블이 있는 pod만 접속할 수 있습니다.
+- **pool 선택:** 트레이너가 `sandbox-routing` ConfigMap의 스냅샷에서 런타임과 버전 선택
+- **배치 채점:** 보상 계산에 쓸 답안은 배치마다 하나의 pool에서 채점
+- **요청 전송:** CoreDNS에서 headless Service의 `Ready` pod 주소를 조회해 `POST /v1/evaluate` 전송. 채점 중인 pod가 `503`을 반환하면 다른 pod로 재시도
+- **요청 인증:** 트레이너가 `gpu-sandbox`를 대상으로 발급된 projected ServiceAccount 토큰을 첨부하고, 샌드박스 pod가 JWKS로 토큰을 오프라인 검증
+- **접근 제어:** `sandbox` 네임스페이스의 기본 정책은 `default-deny`. `rl-trainer` 네임스페이스에서 `gpusandbox/client=true` 레이블이 있는 pod만 접속 허용
+
+<details>
+<summary><b>pool 버전 전환 시 재채점 기준</b></summary>
+
+- **v2 전환 후 새 답안이 있는 경우:** 새 답안은 v2에서 채점. 같은 배치에 이전 pool에서 채점한 답안이 있으면 그 답안도 v2에서 재채점
+- **모든 답안의 결과가 캐시에 있는 경우:** 결과가 모두 같은 pool에서 나왔으면 버전 전환 후에도 추가 요청 없이 재사용
+- **한 배치를 채점하는 동안 버전이 여러 번 바뀐 경우:** 세 번째 배치 요청에서 채점 대상 답안 전체를 한 pool로 전송
+
+</details>
 
 노드 그룹과 네임스페이스는 [핸즈온 전체 흐름](https://daekeun-ml.github.io/gpu-sandbox-on-aws/handson/)에서 확인하세요. Karpenter NodePool, sandbox gateway, veRL on KubeRay는 [운영 아키텍처](https://daekeun-ml.github.io/gpu-sandbox-on-aws/production/00_architecture/)에서 다룹니다. [아키텍처 그림 원본(.drawio)](diagrams/)
 
@@ -96,7 +104,12 @@ cd gpu-sandbox-on-aws
 ./scripts/quickstart.sh
 ```
 
-AWS 실습을 진행하려면 AWS CLI로 실습 계정에 로그인하세요. Bash, Python 3, `jq`, `kubectl`, Helm, Docker Buildx가 필요합니다. A, B1, C에는 uv, Node.js, AWS CDK CLI와 Session Manager 플러그인도 필요합니다. B2는 Bash 4 이상을 사용합니다.
+**AWS 실습 준비 사항**
+
+- **계정 로그인:** AWS CLI로 실습 계정에 로그인
+- **공통 도구:** Bash, Python 3, `jq`, `kubectl`, Helm, Docker Buildx
+- **시나리오 A, B1, C:** uv, Node.js, AWS CDK CLI, Session Manager 플러그인 추가 설치
+- **시나리오 B2:** Bash 4 이상 필요
 
 | 시나리오 | 무엇을 실행하나요? | 시작 명령 |
 |---|---|---|

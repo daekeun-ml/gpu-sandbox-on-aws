@@ -13,10 +13,10 @@ This AWS lab runs model-generated GPU kernels in sandboxes separate from the tra
   </picture>
 </a>
 
-The diagram shows **A** training on EC2 and **B1** training on SageMaker HyperPod. Both send code to sandboxes on EC2 for grading. In **B2**, HyperPod runs the system, training and grading workers. [B2 architecture and hands-on guide](https://daekeun-ml.github.io/gpu-sandbox-on-aws/en/handson/scenarios/b/b2/)
+In scenarios A and B1, you connect to the EKS API through an SSM tunnel. In B2, all workers run on SageMaker HyperPod and you connect to the EKS API directly. [B2 architecture and hands-on guide](https://daekeun-ml.github.io/gpu-sandbox-on-aws/en/handson/scenarios/b/b2/)
 
 <details>
-<summary><b>Follow one grading request</b></summary>
+<summary><b>How kernel grading determines the training reward</b></summary>
 
 The training node sends a generated kernel to the selected sandbox pool. The trainer keeps the pool version fixed while grading the answers generated for one prompt. The sandbox returns correctness and speedup, which the trainer uses to calculate the reward.
 
@@ -33,53 +33,66 @@ The training node sends a generated kernel to the selected sandbox pool. The tra
 
 ## Architecture
 
-A, B1 and C use the CDK stack with a private EKS API. Managed B2 provisions the EKS cluster and HyperPod workers in one CloudFormation stack. C runs scoring and version changes on CPU sandboxes.
+- **Scenario A:** Separate EC2 GPU nodes for model training and code grading
+- **Scenario B1:** Model training on SageMaker HyperPod and code grading in EC2 sandboxes
+- **Scenario B2:** System, training and grading workers all on HyperPod
+- **Scenario C:** Grading prepared submissions and switching pool versions in CPU sandboxes
+
+Scenarios A, B1 and C use the CDK to deploy an EKS cluster with a private API endpoint. In B2, one CloudFormation stack creates the EKS cluster and the HyperPod workers together.
 
 ### Scenario A: EC2 GPU (default)
 
 ![Scenario A: the private EKS API reached through the SSM tunnel, and a trainer on g5.2xlarge sending kernel code to gVisor pools on two g5.xlarge nodes](docs/images/architecture/scenario-a.drawio.png)
 
-*Takeaway: The trainer and the gVisor pools both run on EC2 nodes of EKS, and the model comes from Hugging Face Hub through the NAT.*
+The training node downloads the model weights from Hugging Face Hub through the NAT gateway.
 
 <details>
-<summary><b>Scenario B1: training on HyperPod</b></summary>
+<summary><b>Scenario B1 (HyperPod training, EC2 grading)</b></summary>
 
 ![Scenario B1: the trainer on a HyperPod instance group and the gVisor pools on EC2 nodes](docs/images/architecture/scenario-b1.drawio.png)
 
-*Takeaway: Only the trainer moves to a HyperPod instance group (ml.g5.2xlarge), booted with lifecycle scripts from S3; the sandboxes stay on the same EC2 gVisor nodes as in A.*
+The HyperPod training worker (`ml.g5.2xlarge`) runs lifecycle scripts from S3 at startup. The EC2 gVisor pool grades submissions as in scenario A.
 
 </details>
 
 <details>
-<summary><b>Scenario B2: training and sandboxes on HyperPod</b></summary>
+<summary><b>Scenario B2 (HyperPod training and grading)</b></summary>
 
 ![Amazon EKS schedules pods on the HyperPod system, trainer and sandbox instance groups](diagrams/scenario-b2.drawio.png?layout=aws)
 
-*EKS schedules the training job. The HyperPod `trainer` sends code to the `sandbox` group on the right, and the CPU worker in `system` sends benchmark requests to the same grading pool.*
+EKS schedules the training job. The `trainer` worker sends code to the `sandbox` group for grading. During the benchmark, the CPU worker in `system` also sends requests to that pool.
 
 [B2 hands-on](https://daekeun-ml.github.io/gpu-sandbox-on-aws/en/handson/scenarios/b/b2/), [Earlier worker overview](diagrams/variants/b2-worker-overview/scenario-b2.drawio.png)
 
 </details>
 
 <details>
-<summary><b>Scenario C: CPU only</b></summary>
+<summary><b>Scenario C (CPU only)</b></summary>
 
 ![Scenario C: CPU pools of three runtimes on one c8i.2xlarge, no GPU](docs/images/architecture/scenario-c.drawio.png)
 
-*Takeaway: With no GPU node, the pools of three runtimes share one c8i.2xlarge, and a simulate Job on the system nodes sends golden code in place of the trainer.*
+The grading pools for all three runtimes share one `c8i.2xlarge` instance. The `simulate` Job on a system node submits the prepared test cases in place of a trainer.
 
 </details>
 
 ### Request path
 
-- Each time the trainer sends requests to the sandbox, it picks the runtime and version from a snapshot of the routing ConfigMap (`sandbox-routing`), and it takes all results of one reward batch from one pool.
-    - **If you switch to v2 during training**: when the batch has completions that still need scoring, cached results from the previous pool that fall in the same batch are scored again on the v2 pool.
-    - **When every completion in a batch is already cached from one pool**: the trainer uses those results without calling the sandbox, even after a switch.
-    - **If the routing switches more than once within one batch**: the third request sends the whole batch to one pool, so one batch is always scored by one version.
-- The trainer resolves the headless Service through CoreDNS and sends `POST /v1/evaluate` straight to each Ready pod. A busy pod answers `503`, and the trainer retries another pod.
-- Each request carries a projected ServiceAccount token with the audience `gpu-sandbox`, which the pod verifies offline against the JWKS. The `sandbox` namespace is default-deny, so only labelled pods from `rl-trainer` can connect.
+- **Pool selection:** The trainer reads the runtime and version from a snapshot of the `sandbox-routing` ConfigMap.
+- **Batch grading:** Rewards for a batch use grading results from a single pool.
+- **Request delivery:** The trainer resolves the headless Service through CoreDNS and sends `POST /v1/evaluate` directly to a `Ready` pod. On a `503` from a busy pod, it retries another pod.
+- **Authentication:** The trainer sends a projected ServiceAccount token with audience `gpu-sandbox`. The sandbox pod verifies the token offline using the JWKS.
+- **Network access:** The `sandbox` namespace denies traffic by default. Only pods labelled `gpusandbox/client=true` in the `rl-trainer` namespace can connect.
 
-The production layout (Karpenter NodePools, sandbox gateway, veRL on KubeRay) is in [Production 00 Architecture](https://daekeun-ml.github.io/gpu-sandbox-on-aws/en/production/00_architecture/), and node groups, namespaces and a reading of each arrow are in [Hands-on 00 Overview](https://daekeun-ml.github.io/gpu-sandbox-on-aws/en/handson/). The diagram sources (`.drawio`) are in [`diagrams/`](diagrams/).
+<details>
+<summary><b>When a pool switch triggers regrading</b></summary>
+
+- **New submissions after a switch to v2:** Grade new submissions on v2 and regrade any submissions in the same batch with cached results from the previous pool.
+- **All results cached from one pool:** Reuse the results without contacting the sandbox, even after a switch.
+- **Repeated switches within a batch:** On the third batch request, send all submissions that need sandbox grading to one pool.
+
+</details>
+
+The [hands-on overview](https://daekeun-ml.github.io/gpu-sandbox-on-aws/en/handson/) covers node groups and namespaces. The [production architecture](https://daekeun-ml.github.io/gpu-sandbox-on-aws/en/production/00_architecture/) covers Karpenter NodePools, the sandbox gateway and veRL on KubeRay. [Diagram sources (.drawio)](diagrams/)
 
 ## Getting started
 
@@ -91,7 +104,12 @@ cd gpu-sandbox-on-aws
 ./scripts/quickstart.sh
 ```
 
-For the AWS labs, sign in to your lab account with the AWS CLI and install Bash, Python 3, `jq`, `kubectl`, Helm and Docker Buildx. A, B1 and C also need uv, Node.js, the AWS CDK CLI and the Session Manager plugin. Use Bash 4 or newer for B2.
+**AWS lab prerequisites**
+
+- **Account:** Sign in to the lab account with the AWS CLI
+- **All scenarios:** Bash, Python 3, `jq`, `kubectl`, Helm and Docker Buildx
+- **Scenarios A, B1 and C:** Also install uv, Node.js, the AWS CDK CLI and the Session Manager plugin
+- **Scenario B2:** Bash 4 or newer
 
 | Scenario | What you run | Start the walkthrough |
 |---|---|---|
